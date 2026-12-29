@@ -8,9 +8,11 @@
 
 mod refresh;
 
+use std::time::Duration;
+
 use derive_more::Debug;
 use tokio_util::sync::CancellationToken;
-use tracing::{instrument, warn};
+use tracing::{info, instrument, warn};
 use wayle_core::Property;
 use wayle_traits::ServiceMonitoring;
 
@@ -22,6 +24,9 @@ use crate::{
     service::MangoService,
     types::FocusedClient,
 };
+
+const RECONNECT_DELAY_MIN: Duration = Duration::from_millis(100);
+const RECONNECT_DELAY_MAX: Duration = Duration::from_secs(5);
 
 /// Clones of the service's [`Property`] fields, refreshed by the watch loops on
 /// each frame.
@@ -70,7 +75,7 @@ async fn monitor_loop(
     handles: MonitoringHandles,
     cancellation_token: CancellationToken,
 ) {
-    watch_loop(stream, cancellation_token, "monitor", |line| {
+    watch_loop(stream, cancellation_token, WATCH_ALL_MONITORS, |line| {
         refresh::apply_monitor_frame(&handles, line);
     })
     .await;
@@ -81,7 +86,7 @@ async fn client_loop(
     handles: MonitoringHandles,
     cancellation_token: CancellationToken,
 ) {
-    watch_loop(stream, cancellation_token, "client", |line| {
+    watch_loop(stream, cancellation_token, WATCH_ALL_CLIENTS, |line| {
         refresh::apply_client_frame(&handles, line);
     })
     .await;
@@ -90,7 +95,7 @@ async fn client_loop(
 async fn watch_loop(
     mut stream: WatchStream,
     cancellation_token: CancellationToken,
-    kind: &'static str,
+    subscription: &'static str,
     mut on_frame: impl FnMut(&str),
 ) {
     loop {
@@ -99,14 +104,41 @@ async fn watch_loop(
             next_line = stream.next_line() => match next_line {
                 Ok(Some(line)) => on_frame(&line),
                 Ok(None) => {
-                    warn!(kind, "mango watch stream closed");
-                    return;
+                    warn!(subscription, "mango watch stream closed");
+                    reconnect(&mut stream, &cancellation_token, subscription).await;
                 }
                 Err(err) => {
-                    warn!(error = %err, kind, "mango watch stream read error");
-                    return;
+                    warn!(error = %err, subscription, "mango watch stream read error");
+                    reconnect(&mut stream, &cancellation_token, subscription).await;
                 }
             }
         }
+    }
+}
+
+/// Replaces a dead stream with a fresh subscription, retrying until it succeeds
+/// or the service is cancelled.
+///
+/// Mango drops a watcher as soon as one send to it fails, which a burst of
+/// updates can cause. The new stream starts with a full snapshot.
+async fn reconnect(
+    stream: &mut WatchStream,
+    cancellation_token: &CancellationToken,
+    subscription: &'static str,
+) {
+    let mut delay = RECONNECT_DELAY_MIN;
+
+    loop {
+        tokio::select! {
+            _ = cancellation_token.cancelled() => return,
+            () = tokio::time::sleep(delay) => {}
+        }
+
+        if let Ok(new_stream) = connect_watch_stream(subscription).await {
+            *stream = new_stream;
+            info!(subscription, "mango watch stream reconnected");
+            return;
+        }
+        delay = (delay * 2).min(RECONNECT_DELAY_MAX);
     }
 }
